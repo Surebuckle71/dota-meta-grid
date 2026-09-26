@@ -1,0 +1,5 @@
+# PyInstaller build output (the .exe is uploaded as a GitHub Release instead)
+build/
+dist/
+*.spec
+__pycache__/
