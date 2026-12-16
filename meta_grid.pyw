@@ -52,15 +52,18 @@ SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}  # first run, or the file is broken: start fresh
 
 
 def save_settings(settings):
     os.makedirs(SETTINGS_DIR, exist_ok=True)
-    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+    tmp = SETTINGS_FILE + ".tmp"   # write a copy first, so a crash can't leave half a file
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
+    os.replace(tmp, SETTINGS_FILE)
 
 
 def steam_userdata_dirs():
@@ -69,7 +72,9 @@ def steam_userdata_dirs():
         r"C:\Program Files (x86)\Steam\userdata",                     # Windows defaults
         r"C:\Program Files\Steam\userdata",
         os.path.expanduser("~/Library/Application Support/Steam/userdata"),  # macOS
-        os.path.expanduser("~/.steam/steam/userdata"),                 # Linux
+        os.path.expanduser("~/.local/share/Steam/userdata"),           # Linux
+        os.path.expanduser("~/.steam/steam/userdata"),
+        os.path.expanduser("~/.var/app/com.valvesoftware.Steam/.local/share/Steam/userdata"),  # Flatpak
     ]
     try:  # Windows: Steam records its install folder (any drive) in the registry
         import winreg
@@ -96,9 +101,14 @@ def guess_grid_file():
     for tail in (["hero_grid_config.json"], []):
         found = {}  # lower-cased path -> path, so the same folder counts once
         for d in steam_userdata_dirs():
-            pattern = os.path.join(d, "*", "570", "remote", "cfg", *tail)
+            # glob.escape: a "[" in the folder name would otherwise be read as a pattern
+            pattern = os.path.join(glob.escape(d), "*", "570", "remote", "cfg", *tail)
             for p in glob.glob(pattern):
-                found.setdefault(os.path.normcase(os.path.abspath(p)), p)
+                if os.path.relpath(p, d).split(os.sep)[0] == "0":
+                    continue  # userdata\0 is not a real Steam account
+                # realpath: on Linux ~/.steam/steam is usually a link to
+                # ~/.local/share/Steam, so the same folder must count once
+                found.setdefault(os.path.normcase(os.path.realpath(p)), p)
         if len(found) == 1:
             path = found.popitem()[1]
             return path if tail else os.path.join(path, "hero_grid_config.json")
@@ -188,9 +198,12 @@ def _cut_object(text, start):
 def _js_to_json(js):
     """The embedded data is a JavaScript object, which looks like JSON except
     keys have no quotes (grids:{...} instead of "grids":{...}). Add the quotes
-    so Python's json module can read it."""
+    so Python's json module can read it. Also turn the short forms JavaScript
+    tools write for some values into JSON: !0 -> true, !1 -> false,
+    void 0 / undefined -> null."""
     out, i, in_str = [], 0, False
     key = re.compile(r"([A-Za-z_$][\w$]*)\s*:")
+    literals = [("void 0", "null"), ("undefined", "null"), ("!0", "true"), ("!1", "false")]
     while i < len(js):
         c = js[i]
         if in_str:
@@ -208,9 +221,19 @@ def _js_to_json(js):
             i += 1
             continue
         m = key.match(js, i)
-        if m and out and out[-1] in "{,":
+        # a key comes right after { or , (spaces in between are allowed)
+        before = next((ch for part in reversed(out) for ch in reversed(part)
+                       if not ch.isspace()), "") if m else ""
+        if m and before and before in "{,":
             out.append('"%s":' % m.group(1))
             i = m.end()
+            continue
+        lit = next(((js_word, json_word) for js_word, json_word in literals
+                    if js.startswith(js_word, i)
+                    and not re.match(r"[\w$]", js[i + len(js_word):i + len(js_word) + 1])), None)
+        if lit:
+            out.append(lit[1])
+            i += len(lit[0])
             continue
         out.append(c)
         i += 1
@@ -248,17 +271,26 @@ def download_grids():
     return parse_grids(fetch_page())
 
 
+def config_name(config):
+    """The name of one grid config, or "" if it has none (or isn't a config)."""
+    if not isinstance(config, dict):
+        return ""
+    return str(config.get("config_name") or "")
+
+
 def pick_configs(grids, mode, parts):
     """From downloaded grids, return the configs for one grid type and the
     chosen parts, in the site's order. mode="matches_wr", parts=["All Roles"]
     gives [{"config_name": "Dota2ProTracker 7.41f - All Roles (>50% winrate)", ...}]."""
     picked = []
-    configs = grids.get(mode, {}).get("configs", [])
+    configs = (grids.get(mode) or {}).get("configs") if isinstance(grids, dict) else None
+    if not isinstance(configs, list):
+        raise ParseError(f"no grid list found under '{mode}'")
     for part in GRID_PARTS:
         if part not in parts:
             continue
         cfg = next((c for c in configs
-                    if c.get("config_name", "").endswith(" - " + part)), None)
+                    if config_name(c).endswith(" - " + part)), None)
         if cfg is None or not cfg.get("categories"):
             raise ParseError(f"no '{part}' grid found under '{mode}'")
         # All three grid types have the same names on the site. Add the type,
@@ -278,10 +310,15 @@ KEEP_BACKUPS = 10
 
 
 def list_backups(folder):
-    """This program's backups in `folder`, oldest first. The date-time in the
-    name sorts correctly as text, so a plain sort is enough."""
+    """This program's backups in `folder`, oldest first. Sorted by the
+    date-time in the name, then by the _2, _3, ... number (as a number, so
+    _10 comes after _9)."""
+    def order(name):
+        stamp = re.search(r"\d{8}-\d{6}", name).group()
+        extra = re.search(r"_(\d+)\.json$", name)
+        return stamp, int(extra.group(1)) if extra else 1
     try:
-        return sorted(n for n in os.listdir(folder) if BACKUP_PATTERN.fullmatch(n))
+        return sorted((n for n in os.listdir(folder) if BACKUP_PATTERN.fullmatch(n)), key=order)
     except OSError:
         return []
 
@@ -312,24 +349,24 @@ def undo_last_update(grid_file):
         raise ValueError("No backups to restore yet. One is made each time you "
                          "click Update Meta Grid.")
     newest = backups[-1]
+    msg = f"Undone. Restored the backup from {backup_time(newest)}.\n"
     if os.path.isfile(grid_file):
         shutil.copy2(grid_file, os.path.join(folder, "hero_grid_config_before_undo.json"))
+        msg += "The replaced file was kept as hero_grid_config_before_undo.json.\n"
     os.replace(os.path.join(folder, newest), grid_file)
-    return (f"Undone. Restored the backup from {backup_time(newest)}.\n"
-            "The replaced file was kept as hero_grid_config_before_undo.json.\n"
-            "Restart Dota 2 to see it.")
+    return msg + "Restart Dota 2 to see it."
 
 
 def installed_overview(grid_file):
     """The Dota2ProTracker overview grid that is in your grid file right now,
     or None. Used to mark which heroes in the preview are new."""
     try:
-        with open(grid_file, encoding="utf-8") as f:
+        with open(grid_file, encoding="utf-8-sig") as f:
             configs = json.load(f).get("configs", [])
         return next((c for c in configs
-                     if c.get("config_name", "").startswith(SITE_PREFIX)
-                     and " - All Roles" in c["config_name"]), None)
-    except (OSError, ValueError, AttributeError):
+                     if config_name(c).startswith(SITE_PREFIX)
+                     and " - All Roles" in config_name(c)), None)
+    except (OSError, ValueError, AttributeError, TypeError):
         return None
 
 
@@ -365,16 +402,19 @@ def update_grid(grid_file, merge, mode=DEFAULT_GRID_MODE, parts=("All Roles",)):
     exists = os.path.isfile(grid_file)
 
     if merge and exists:
-        with open(grid_file, encoding="utf-8") as f:
+        # utf-8-sig: also reads files that some editors save with a "BOM" mark
+        with open(grid_file, encoding="utf-8-sig") as f:
             try:
                 data = json.load(f)
             except ValueError:
-                raise ValueError("Your current hero_grid_config.json isn't valid JSON, "
-                                 "so it can't be merged. Nothing was changed.\n"
-                                 "Choose 'Replace' instead (it still makes a backup).")
+                data = None
+        if not isinstance(data, dict) or not isinstance(data.get("configs", []), list):
+            raise ValueError("Your current hero_grid_config.json isn't a hero grid file "
+                             "this program can read, so it can't be merged. Nothing was changed.\n"
+                             "Choose 'Replace' instead (it still makes a backup).")
         # keep every config that isn't from dota2protracker, put the new ones first
         kept = [c for c in data.get("configs", [])
-                if not c.get("config_name", "").startswith(SITE_PREFIX)]
+                if not config_name(c).startswith(SITE_PREFIX)]
         data["configs"] = new_configs + kept
         data.setdefault("version", 3)
     else:
@@ -386,9 +426,14 @@ def update_grid(grid_file, merge, mode=DEFAULT_GRID_MODE, parts=("All Roles",)):
     # Write to a temporary file first, then swap it in. If something fails
     # halfway, your real file is never left half-written.
     tmp = grid_file + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, grid_file)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, grid_file)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)   # don't leave the half-written copy lying around
+        raise
 
     how = "merged" if merge else "replaced"
     if len(new_configs) == 1:
@@ -570,8 +615,11 @@ def main():
         # Compare with the overview that is in the grid file right now:
         # {"Carry": {48, 12, ...}, ...}
         installed = installed_overview(path_var.get().strip())
-        installed_ids = ({c["category_name"]: set(c["hero_ids"]) for c in installed["categories"]}
-                         if installed else {})
+        try:
+            installed_ids = ({c["category_name"]: set(c["hero_ids"]) for c in installed["categories"]}
+                             if installed else {})
+        except (KeyError, TypeError):   # odd file: just don't compare
+            installed, installed_ids = None, {}
         changes = 0
         for cat in config["categories"]:
             if cat["category_name"] == "All Heroes":
@@ -647,7 +695,9 @@ def main():
 
     # --- which grids to install (any combination) ---
     tk.Label(form, text="GRIDS TO INSTALL", font=(display, 10), bg=BG, fg=MUTED).pack(anchor="w")
-    saved_parts = settings.get("parts", ["All Roles"])
+    saved_parts = settings.get("parts")
+    if not isinstance(saved_parts, list):
+        saved_parts = ["All Roles"]
     part_vars = {part: tk.BooleanVar(value=part in saved_parts) for part in GRID_PARTS}
     check_row(form, [(GRID_PARTS[p], v) for p, v in part_vars.items()],
               (body, 9)).pack(anchor="w", pady=(3, 0))
@@ -669,30 +719,58 @@ def main():
         status.config(text=text, fg=color)
         root.update_idletasks()   # redraw now, before the slow download starts
 
+    # The update downloads the page, which can take a while. Like the preview
+    # below, it runs in a background thread so the window doesn't freeze.
+    # The thread puts its results in update_result, and check_update (run by
+    # the window every 100 ms) shows them.
+    update_result = {}
+
+    def run_update(grid_file, merge, mode, parts):
+        # background thread: no Tkinter calls in here
+        try:
+            update_result["msg"], update_result["grids"] = update_grid(grid_file, merge, mode, parts)
+            if not names:
+                update_result["names"] = hero_names()
+        except (FetchError, ParseError, ValueError, OSError) as e:
+            update_result["error"] = e
+
+    def check_update(thread):
+        if thread.is_alive():
+            root.after(100, check_update, thread)
+            return
+        button.config(state="normal", text="UPDATE META GRID")
+        undo_button.config(state="normal")
+        if "error" in update_result:
+            show(error_text(update_result["error"]), DIRE)
+            return
+        latest["grids"] = update_result["grids"]
+        names.update(update_result.get("names", {}))
+        draw_board()
+        refresh_header()
+        show(update_result["msg"], RADIANT)
+
     def on_click():
+        if button["state"] == "disabled":   # an update is already running
+            return
         grid_file = path_var.get().strip()
         if not grid_file:
             show("Pick your hero_grid_config.json first (Browse…).", DIRE)
             return
         mode = mode_var.get()
         parts = [p for p, v in part_vars.items() if v.get()]
-        save_settings({"grid_file": grid_file, "merge": merge_var.get(),
-                       "grid_mode": mode, "parts": parts})
-        button.config(state="disabled", text="UPDATING…")
-        show("Downloading today's meta from dota2protracker.com…", MUTED)
         try:
-            msg, grids = update_grid(grid_file, merge_var.get(), mode, parts)
-        except (FetchError, ParseError, ValueError, OSError) as e:
-            show(error_text(e), DIRE)
-        else:
-            latest["grids"] = grids
-            if not names:
-                names.update(hero_names())
-            draw_board()
-            refresh_header()
-            show(msg, RADIANT)
-        finally:
-            button.config(state="normal", text="UPDATE META GRID")
+            save_settings({"grid_file": grid_file, "merge": merge_var.get(),
+                           "grid_mode": mode, "parts": parts})
+        except OSError:
+            pass   # settings are only a convenience; still do the update
+        button.config(state="disabled", text="UPDATING…")
+        undo_button.config(state="disabled")   # no Undo while the file is being written
+        show("Downloading today's meta from dota2protracker.com…", MUTED)
+        update_result.clear()
+        thread = threading.Thread(target=run_update, daemon=True,
+                                  args=(grid_file, merge_var.get(), mode, parts))
+        thread.start()
+        root.after(100, check_update, thread)
 
     def on_undo():
         grid_file = path_var.get().strip()
@@ -719,8 +797,9 @@ def main():
     button = flat_button(actions, "UPDATE META GRID", on_click, (display, 14), GOLD, BG, GOLD_HI,
                          disabledforeground="#6B5A36", pady=10)
     button.pack(side="left", fill="x", expand=True)
-    flat_button(actions, "Undo last update", on_undo, (body, 9), PANEL, TEXT, LINE,
-                padx=14).pack(side="left", fill="y", padx=(6, 0))
+    undo_button = flat_button(actions, "Undo last update", on_undo, (body, 9), PANEL, TEXT, LINE,
+                              padx=14)
+    undo_button.pack(side="left", fill="y", padx=(6, 0))
     status.pack(fill="x", padx=PAD, pady=(0, PAD))
     root.bind("<Return>", lambda e: on_click())
 
@@ -737,6 +816,8 @@ def main():
             result["names"] = hero_names()
         except (FetchError, ParseError) as e:
             result["error"] = e
+        except Exception as e:   # anything else: show it instead of hanging on "Loading…"
+            result["error"] = ParseError(repr(e))
 
     def check_preview():
         if worker.is_alive():
@@ -746,14 +827,18 @@ def main():
         if "grids" in latest:
             draw_board()   # an Update finished first; just refresh the names
             return
+        # Only change the status if nothing else (e.g. an Update) has used it since.
+        untouched = status["text"].startswith("Loading today's meta")
         if "error" in result:
             draw_board("Couldn't load a preview.")
-            show(error_text(result["error"]), DIRE)
+            if untouched:
+                show(error_text(result["error"]), DIRE)
             return
         latest["grids"] = result["grids"]
         draw_board()
         refresh_header()
-        show("Preview of today's meta. Nothing is installed until you click Update Meta Grid.", MUTED)
+        if untouched:
+            show("Preview of today's meta. Nothing is installed until you click Update Meta Grid.", MUTED)
 
     worker = threading.Thread(target=load_preview, daemon=True)
     worker.start()

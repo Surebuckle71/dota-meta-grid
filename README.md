@@ -25,15 +25,18 @@ No Python needed for the .exe.
   *>50% winrate* or *D2PT rating*.
 - **Grids to install.** The overview (one row per role) and/or the Carry,
   Mid, Offlane, Support and Hard Support grids.
-- **Merge or replace.** Merge keeps your own grids and only swaps out old
-  Dota2ProTracker ones. Replace leaves only the meta grids.
+- **Merge or replace.** Merge keeps your own grids and replaces all
+  Dota2ProTracker grids with the ones you picked. Replace leaves only the
+  meta grids.
 - **Backups and undo.** Your current grid file is backed up before every
   update (the 10 newest backups are kept). *Undo last update* puts the
   previous one back.
 - **Finds your grid file.** It looks for
   `Steam\userdata\<Steam ID>\570\remote\cfg\hero_grid_config.json`
   on its own. If your PC has several Steam accounts with Dota, pick yours with
-  **Browse…**. Your choice is remembered.
+  **Browse…**. Your choices are saved when you click Update (in
+  `%APPDATA%\DotaMetaGrid\settings.json`, or `~/.config/DotaMetaGrid/` on
+  macOS/Linux).
 
 The grids update daily on the site, so open the app every few days or after a
 patch and click Update. Your Dota grid only changes when you click Update.
@@ -44,6 +47,8 @@ patch and click Update. Your Dota grid only changes when you click Update.
 pip install -r requirements.txt
 python meta_grid.pyw
 ```
+
+On Linux you may also need `sudo apt install python3-tk`.
 
 To build the .exe yourself on Windows, double-click `build_exe.bat`. The
 result is `dist\DotaMetaGrid.exe`.
